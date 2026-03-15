@@ -1,0 +1,290 @@
+# --------------------------------------------------
+# 0. Install and Load Packages
+# --------------------------------------------------
+
+packages <- c("dplyr","tidyr","lubridate","ggplot2","caret",
+              "rpart","rpart.plot","nnet","pROC","zoo","forecast",
+              "recipes","themis")
+
+install.packages(setdiff(packages, rownames(installed.packages())))
+lapply(packages, library, character.only = TRUE)
+
+# --------------------------------------------------
+# 1. Load Data
+# --------------------------------------------------
+
+data <- read.csv("OnlineRetail.csv", stringsAsFactors = FALSE)
+
+set.seed(123)
+data <- data[sample(nrow(data),30000),]
+
+data$InvoiceDate <- as.POSIXct(data$InvoiceDate,
+                               format="%m/%d/%Y %H:%M",
+                               tz="UTC")
+head(data$InvoiceDate)
+# --------------------------------------------------
+# 2. Data Cleaning
+# --------------------------------------------------
+
+data <- data[!is.na(data$CustomerID) & !is.na(data$Description),]
+
+data <- data[data$Quantity > 0,]
+data <- data[data$UnitPrice > 0,]
+
+data <- data[!grepl("^C", data$InvoiceNo),]
+
+data <- data[!duplicated(data),]
+
+data$TotalSpent <- data$Quantity * data$UnitPrice
+
+# --------------------------------------------------
+# 3. Exploratory Data Analysis
+# --------------------------------------------------
+
+ggplot(data, aes(TotalSpent)) +
+  geom_histogram(bins=40, fill="steelblue") +
+  theme_minimal()
+
+country_sales <- data %>%
+  group_by(Country) %>%
+  summarise(Sales=sum(TotalSpent)) %>%
+  arrange(desc(Sales))
+
+ggplot(head(country_sales,10),
+       aes(reorder(Country,Sales),Sales)) +
+  geom_bar(stat="identity", fill="darkgreen") +
+  coord_flip() +
+  theme_minimal()
+
+# --------------------------------------------------
+# 4. Feature Engineering (RFM)
+# --------------------------------------------------
+
+snapshot_date <- max(data$InvoiceDate, na.rm = TRUE) + 1
+
+customer_data <- data %>%
+  group_by(CustomerID) %>%
+  summarise(
+    Frequency = n(),
+    Monetary = sum(TotalSpent),
+    Recency = as.numeric(difftime(snapshot_date,
+                                  max(InvoiceDate),
+                                  units="days"))
+  ) %>%
+  ungroup()
+
+customer_data <- customer_data[complete.cases(customer_data),]
+
+# --------------------------------------------------
+# 5. Churn Definition
+# --------------------------------------------------
+
+customer_data$IsChurned <- ifelse(
+  customer_data$Recency > 90 |
+    (customer_data$Frequency <=3 &
+       customer_data$Monetary <=100),
+  1,0)
+
+# --------------------------------------------------
+# 6. Clustering (K-Means)
+# --------------------------------------------------
+
+scaled_features <- scale(customer_data[,c("Recency","Frequency","Monetary")])
+set.seed(123)
+
+kmeans_model <- kmeans(scaled_features,
+                       centers=3,
+                       nstart=25)
+
+customer_data$Cluster <- kmeans_model$cluster
+
+# --------------------------------------------------
+# PCA Visualization
+# --------------------------------------------------
+
+pca <- prcomp(scaled_features)
+
+pca_df <- data.frame(
+  PC1=pca$x[,1],
+  PC2=pca$x[,2],
+  Cluster=factor(customer_data$Cluster)
+)
+
+ggplot(pca_df,
+       aes(PC1,PC2,color=Cluster)) +
+  geom_point(alpha=0.7) +
+  theme_minimal()
+
+# --------------------------------------------------
+# 7. Train Test Split
+# --------------------------------------------------
+
+set.seed(123)
+
+trainIndex <- createDataPartition(customer_data$IsChurned,
+                                  p=0.7,
+                                  list=FALSE)
+
+train <- customer_data[trainIndex,]
+test <- customer_data[-trainIndex,]
+
+# --------------------------------------------------
+# Scaling
+# --------------------------------------------------
+
+preProc <- preProcess(train[,c("Recency","Frequency","Monetary", "Cluster")],
+                      method=c("center","scale"))
+
+train_scaled <- predict(preProc,
+                        train[,c("Recency","Frequency","Monetary", "Cluster")])
+
+test_scaled <- predict(preProc,
+                       test[,c("Recency","Frequency","Monetary", "Cluster")])
+
+train_scaled$IsChurned <- as.factor(train$IsChurned)
+
+test_scaled$IsChurned <- as.factor(test$IsChurned)
+
+# --------------------------------------------------
+# 8. Decision Tree Model
+# --------------------------------------------------
+
+dt_model <- rpart(IsChurned ~ Recency+Frequency+Monetary+Cluster,
+                  data=train_scaled,
+                  method="class",
+                  cp=0.01)
+
+rpart.plot(dt_model)
+
+# --------------------------------------------------
+# 9. Neural Network Model
+# --------------------------------------------------
+
+nn_model <- nnet(IsChurned ~ Recency+Frequency+Monetary+Cluster,
+                 data=train_scaled,
+                 size=5,
+                 decay=0.1,
+                 maxit=200,
+                 trace=FALSE)
+
+# --------------------------------------------------
+# 10. Predictions
+# --------------------------------------------------
+
+pred_dt <- predict(dt_model,
+                   test_scaled,
+                   type="class")
+
+pred_dt_prob <- predict(dt_model,
+                        test_scaled,
+                        type="prob")[,2]
+
+pred_nn_prob <- predict(nn_model,
+                        test_scaled,
+                        type="raw")
+
+pred_nn <- ifelse(pred_nn_prob > 0.5,1,0)
+
+# --------------------------------------------------
+# 11. Evaluation
+# --------------------------------------------------
+
+confusionMatrix(pred_dt,
+                as.factor(test_scaled$IsChurned))
+
+confusionMatrix(as.factor(pred_nn),
+                as.factor(test_scaled$IsChurned))
+
+roc_dt <- roc(as.numeric(test_scaled$IsChurned),
+              pred_dt_prob)
+
+roc_nn <- roc(as.numeric(test_scaled$IsChurned),
+              pred_nn_prob)
+
+plot(roc_dt, col="red", main="ROC Curve")
+plot(roc_nn, add=TRUE, col="blue")
+
+legend("bottomright",
+       legend=c("Decision Tree","Neural Network"),
+       col=c("red","blue"),
+       lty=1)
+
+# --------------------------------------------------
+# 12. SMOTE using themis
+# --------------------------------------------------
+
+train_smote_df <- train_scaled
+
+train_smote_df$Cluster <- as.numeric(as.character(train_smote_df$Cluster))
+
+smote_recipe <- recipe(IsChurned ~ ., data=train_smote_df) %>%
+  step_smote(IsChurned)
+
+smote_prep <- prep(smote_recipe)
+
+train_smote <- bake(smote_prep, new_data=NULL)
+
+# retrain neural network
+nn_model_smote <- nnet(IsChurned ~ Recency+Frequency+Monetary+Cluster,
+                       data=train_smote,
+                       size=5,
+                       decay=0.1,
+                       maxit=200,
+                       trace=FALSE)
+
+pred_nn_smote_prob <- predict(nn_model_smote,
+                              test_scaled,
+                              type="raw")
+
+pred_nn_smote <- ifelse(pred_nn_smote_prob >0.5,1,0)
+
+confusionMatrix(as.factor(pred_nn_smote),
+                as.factor(test_scaled$IsChurned))
+
+# --------------------------------------------------
+# 13. Time Series Analysis
+# --------------------------------------------------
+
+monthly_sales <- data %>%
+  mutate(Month=format(InvoiceDate,"%Y-%m")) %>%
+  group_by(Month) %>%
+  summarise(TotalSales=sum(TotalSpent)) %>%
+  arrange(Month)
+
+monthly_sales <- monthly_sales %>%
+  mutate(Month = as.Date(paste0(Month, "-01")))
+monthly_sales <- monthly_sales %>% filter(!is.na(Month))
+
+# Sales trend
+
+ggplot(monthly_sales,
+       aes(Month,TotalSales)) +
+  geom_line(color="steelblue") +
+  theme_minimal()
+
+# Moving average
+
+monthly_sales$MA3 <- zoo::rollmean(monthly_sales$TotalSales,
+                                   k=3,
+                                   fill=NA)
+
+ggplot(monthly_sales,
+       aes(Month)) +
+  geom_line(aes(y=TotalSales), color="grey") +
+  geom_line(aes(y=MA3), color="red") +
+  theme_minimal()
+
+# --------------------------------------------------
+# ARIMA Forecast
+# --------------------------------------------------
+
+ts_data <- ts(monthly_sales$TotalSales,
+              frequency=12,
+              start=c(year(min(monthly_sales$Month)),
+                      month(min(monthly_sales$Month))))
+
+arima_model <- auto.arima(ts_data)
+
+forecasted <- forecast(arima_model, h=6)
+
+plot(forecasted)
